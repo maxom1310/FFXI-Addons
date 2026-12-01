@@ -1,10 +1,10 @@
 _addon.name = 'TradePlayer'
-_addon.author = 'Tny5989'
+_addon.author = 'Tny5989 (Modified by Maxom)'
 --Updated to 0.2.1b by Skynet
 --Added "party" target to trade to all party members
 --Added "all" keyword to trade full count of desired item in inventory
 --Added named trade lists (lists/<name>.txt): //tp list <name> <target>
-_addon.version = '0.2.1b'
+_addon.version = '0.2.2'
 _addon.commands = {'tradeplayer', 'tp'}
 --Combined into a single file (util/, model/ and command/ folders are no longer needed)
 --Removed the sender-inventory-full check; skip characters with nothing to trade quickly in //tp everyone
@@ -232,7 +232,7 @@ _modules['model/inventory/player'] = function()
     function PlayerInventory:ItemCount(id)
         local count = 0
         for _, value in pairs(self._items) do
-            if type(value) == 'table' and value.id == id then
+            if type(value) == 'table' and value.id == id and (id == 65535 or value.status == 0) then
                 count = count + value.count
             end
         end
@@ -243,11 +243,15 @@ _modules['model/inventory/player'] = function()
     function PlayerInventory:ItemIndex(id, mincount, excluded_slots)
         mincount = mincount and mincount or 1
         excluded_slots = excluded_slots and excluded_slots or {}
+        local best_index, best_count
         for key, value in pairs(self._items) do
-            if type(value) == 'table' and value.id == id and not excluded_slots[key] and value.count >= mincount then
-                return key
+            if type(value) == 'table' and value.id == id and not excluded_slots[key]
+                and (id == 65535 or value.status == 0) and value.count >= mincount
+                and (not best_count or value.count > best_count) then
+                best_index, best_count = key, value.count
             end
         end
+        if best_index then return best_index, best_count end
         return NilInventory.ItemIndex(self, id)
     end
 
@@ -894,32 +898,23 @@ _modules['model/dialogue/factory'] = function()
                 return NilDialogue:NilDialogue()
             end
 
-            local stack_size = tonumber(item.stack) and tonumber(item.stack) or math.huge
             local exclusions = {}
-            while c > stack_size do
-                local index = player:Bag():ItemIndex(tonumber(item.id), stack_size, exclusions)
-                if index == nil then
-                    log('Unable to find items to trade')
-                    return NilDialogue:NilDialogue()
-                end
-                slots[size + 1] = { count = stack_size, item = item, index = index }
-                size = size + 1
-                c = c - stack_size
-                exclusions[slots[#slots].index] = true
-            end
-            if c > 0 then
-                local index = player:Bag():ItemIndex(tonumber(item.id), c, exclusions)
+            while c > 0 do
+                local index, available = player:Bag():ItemIndex(tonumber(item.id), 1, exclusions)
                 if index == NilInventory.INVALID_INDEX then
                     log('Unable to find items to trade')
                     return NilDialogue:NilDialogue()
                 end
 
+                local amount = math.min(c, available)
                 if item.id == 65535 then
-                    slots['0'] = { count = c, item = item, index = index }
+                    slots['0'] = { count = amount, item = item, index = index }
                 else
-                    slots[size + 1] = { count = c, item = item, index = index }
+                    slots[size + 1] = { count = amount, item = item, index = index }
                     size = size + 1
                 end
+                exclusions[index] = true
+                c = c - amount
             end
         end
 
@@ -1621,9 +1616,10 @@ local function InventoryStacks()
             local res = resources.items[entry.id]
             if res then
                 local key = res.en:lower()
-                local s = stacks[key] or { name = res.en, slots = 0, count = 0 }
+                local s = stacks[key] or { name = res.en, slots = 0, count = 0, quantities = {} }
                 s.slots = s.slots + 1
                 s.count = s.count + (entry.count or 1)
+                s.quantities[#s.quantities + 1] = entry.count or 1
                 stacks[key] = s
             end
         end
@@ -1689,11 +1685,10 @@ local function BuildBatches(items)
 end
 
 -- For plain trades: replace any wildcard item with the matching items in this
--- character's inventory. args = count, item, ..., [target]. Returns new args,
--- or nil plus an error message.
+-- character's inventory. Return the expanded arguments and, if needed, batches.
 local function ExpandWildcards(args)
     local npairs_ = #args - (#args % 2)   -- an odd count means the last arg is the target/party
-    local out, slots = {}, 0
+    local out = {}
     local stacks
     for i = 1, npairs_, 2 do
         local count, item = args[i], tostring(args[i + 1])
@@ -1706,19 +1701,58 @@ local function ExpandWildcards(args)
             for _, s in ipairs(matches) do
                 out[#out + 1] = count
                 out[#out + 1] = s.name
-                slots = slots + s.slots
             end
         else
             out[#out + 1] = count
             out[#out + 1] = item
         end
     end
-    if slots > MAX_SLOTS then
-        return nil, ('Wildcard matches %d slots but a trade holds %d. Narrow the pattern or use a list.')
-                    :format(slots, MAX_SLOTS)
+    local batches
+    if stacks then
+        local current, used, requested = {}, 0, {}
+        batches = {}
+        for i = 1, #out, 2 do
+            local item = out[i + 1]
+            local key = (windower.convert_auto_trans(item) or item):lower()
+            local entry = stacks[key]
+            local gil = key == 'gil'
+            local available = gil and windower.ffxi.get_items().gil or (entry and entry.count)
+            local count = tostring(out[i]):lower() == 'all' and available or tonumber(out[i])
+            if not count or count <= 0 or count % 1 ~= 0 then
+                return nil, 'Invalid quantity for ' .. item
+            end
+            if requested[key] then
+                return nil, 'Item matched more than once: ' .. item
+            end
+            requested[key] = true
+            if not available or count > available then
+                return nil, 'Not enough items: ' .. item
+            end
+            local quantities = gil and {count} or entry.quantities
+            table.sort(quantities, function(a, b) return a > b end)
+            local stack_index = 1
+            repeat
+                local amount, slots = 0, 0
+                while amount < count and (gil or used + slots < MAX_SLOTS) do
+                    amount = math.min(count, amount + quantities[stack_index])
+                    stack_index = stack_index + 1
+                    slots = slots + 1
+                end
+                current[#current + 1] = amount
+                current[#current + 1] = item
+                used = used + (gil and 0 or slots)
+                count = count - amount
+                if used == MAX_SLOTS then
+                    batches[#batches + 1] = current
+                    current, used = {}, 0
+                end
+            until count == 0
+        end
+        if #current > 0 then batches[#batches + 1] = current end
+        if #batches <= 1 then batches = nil end
     end
     for i = npairs_ + 1, #args do out[#out + 1] = args[i] end
-    return out
+    return out, nil, batches
 end
 
 local OnSuccess, OnFailure
@@ -1737,7 +1771,7 @@ end
 local function StartNextBatch()
     if not queue then return end
     if #queue.batches == 0 then
-        log('List complete')
+        log('Trade queue complete')
         Finish('complete')
         return
     end
@@ -1754,13 +1788,23 @@ local function StartNextBatch()
     end
     command:SetSuccessCallback(OnSuccess)
     command:SetFailureCallback(OnFailure)
+    if queue.wildcard then
+        local offered = {}
+        for i = 1, #batch, 2 do
+            offered[#offered + 1] = tostring(batch[i]) .. ' x ' .. batch[i + 1]
+        end
+        log('Wildcard batch: ' .. table.concat(offered, ', '))
+    end
     command()
 end
 
 local function ResetCommand()
     command = NilCommand:NilCommand()
     if queue then
-        coroutine.schedule(StartNextBatch, 2)   -- short pause between trades
+        local pending = queue
+        coroutine.schedule(function()
+            if queue == pending then StartNextBatch() end
+        end, 2)
     elseif on_finish then
         Finish('complete')                      -- plain (non-list) trade finished
     end
@@ -1797,6 +1841,23 @@ local function StartList(listname, target, cb)
     StartNextBatch()
 end
 
+local function StartWildcardBatches(args, batches, cb)
+    local target = #args % 2 == 1 and args[#args] or nil
+    if not target then
+        local mob = windower.ffxi.get_mob_by_target('t')
+        target = mob and not mob.is_npc and mob.name
+    end
+    if not target or IsSelf(target) or tostring(target):lower() == 'party' or tostring(target):lower() == 'ally' then
+        log('Multiple wildcard trades require a single player target')
+        if cb then cb('failed') end
+        return
+    end
+    log(('Trading wildcard matches in %d trades'):format(#batches))
+    queue = {target = target, batches = batches, wildcard = true}
+    on_finish = cb
+    StartNextBatch()
+end
+
 -- Plain (non-list) trade for one character. args = count, item, ..., target
 -- cb (optional) is called with a status string when this character is finished
 local function StartTrade(args, cb)
@@ -1814,8 +1875,9 @@ local function StartTrade(args, cb)
     end
 
     -- expand wildcards against this character's own inventory
-    local expanded, err = ExpandWildcards(args)
+    local expanded, err, batches = ExpandWildcards(args)
     if not expanded then return bail(err, 'nothing to trade') end
+    if batches then return StartWildcardBatches(expanded, batches, cb) end
     args = expanded
 
     -- skip characters that don't carry every requested item
@@ -2097,17 +2159,18 @@ local function OnCommand(...)
         return
     end
 
-    if command:Type() == 'NilCommand' then
+    if not queue and command:Type() == 'NilCommand' then
         local given = {...}
         if #given % 2 == 1 and IsSelf(given[#given]) then
             log('You are the trade target')
             return
         end
-        local expanded, err = ExpandWildcards(given)
+        local expanded, err, batches = ExpandWildcards(given)
         if not expanded then
             log(err)
             return
         end
+        if batches then return StartWildcardBatches(expanded, batches) end
         command = CommandFactory.CreateCommand(unpack(expanded))
         command:SetSuccessCallback(OnSuccess)
         command:SetFailureCallback(OnFailure)
