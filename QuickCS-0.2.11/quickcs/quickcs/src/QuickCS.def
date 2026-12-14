@@ -1,0 +1,4 @@
+LIBRARY _quickcs
+EXPORTS
+  luaopen__quickcs
+
